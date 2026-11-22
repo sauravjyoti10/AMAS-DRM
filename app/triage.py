@@ -11,6 +11,8 @@ import json as _json
 import math
 import os
 import re
+import typing
+import urllib.request
 import threading
 import time
 from typing import Callable, List, Optional, Tuple
@@ -18,7 +20,7 @@ from typing import Callable, List, Optional, Tuple
 from app import gazetteer
 from app.config import Settings, get_settings
 from app.geo import haversine_m
-from app.schemas import ParsedIncident, ResourceRequirement, TriageResult
+from app.schemas import ItemName, ParsedIncident, ResourceRequirement, TriageResult
 
 GEO_SUFFIX = ", Guwahati, Assam, India"
 MAX_ATTEMPTS = 5          # upper limit; the time budget (settings.gemini_budget_s) usually stops retries sooner
@@ -87,6 +89,39 @@ def run_triage(raw_sos: str, client=None, settings: Optional[Settings] = None) -
                 break  # another attempt could not finish inside the time budget
             time.sleep(delay)
     raise TriageError(f"Triage failed: {last_error}")
+
+
+def _ollama_post(url: str, payload: dict, timeout_s: float) -> dict:
+    req = urllib.request.Request(url, data=_json.dumps(payload).encode("utf-8"),
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout_s) as r:
+        return _json.loads(r.read().decode("utf-8"))
+
+
+def run_triage_local(raw_sos: str, settings: Optional[Settings] = None, post=None) -> ParsedIncident:
+    """Same extraction as run_triage, but with a local open model served by Ollama.
+    Needs no API key and has no daily quota. The reply is checked against the same Pydantic schema."""
+    settings = settings or get_settings()
+    post = post or _ollama_post
+    allowed = ", ".join(typing.get_args(ItemName))
+    payload = {
+        "model": settings.ollama_model,
+        "stream": False,
+        "format": ParsedIncident.model_json_schema(),   # Ollama forces the reply to match this JSON schema
+        "options": {"temperature": 0},
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT + f"\nAllowed items: {allowed}. Reply with JSON only."},
+            {"role": "user", "content": raw_sos},
+        ],
+    }
+    last_error: Optional[Exception] = None
+    for _ in range(2):
+        try:
+            data = post(settings.ollama_url.rstrip("/") + "/api/chat", payload, settings.ollama_timeout_s)
+            return ParsedIncident.model_validate_json(_strip_fences(data["message"]["content"]))
+        except Exception as exc:  # server not running, model not pulled, bad JSON or schema violation
+            last_error = exc
+    raise TriageError(f"Local triage failed: {last_error}")
 
 
 # ---- rule-based fallback (works offline, no API key) ----

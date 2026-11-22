@@ -13,6 +13,11 @@ class Settings(BaseSettings):
     gemini_timeout_s: float = 10.0   # Google rejects request deadlines shorter than 10 s
     gemini_budget_s: float = 12.0
 
+    # Optional local model served by Ollama (https://ollama.com): no key, no quota, messages stay on this computer.
+    ollama_model: str = "llama3.2:3b"
+    ollama_url: str = "http://localhost:11434"
+    ollama_timeout_s: float = 120.0
+
     postgres_user: str = "amas"
     postgres_password: str = ""
     postgres_db: str = "amas_drm"

@@ -3,6 +3,7 @@
     python -m evaluation.eval_triage                 # rule-based parser, offline gazetteer (reproducible)
     python -m evaluation.eval_triage --online        # also use the OpenStreetMap geocoder
     python -m evaluation.eval_triage --mode gemini   # Gemini (needs GEMINI_API_KEY in .env)
+    python -m evaluation.eval_triage --mode ollama   # local open model through Ollama (no key, no quota)
 
 Location outcomes are scored separately because a wrong pin is worse than no pin:
   correct / wrong_pin / missed          message names a gazetteer locality
@@ -21,7 +22,7 @@ from app import gazetteer
 from app.config import Settings, get_settings
 from app.geo import haversine_m
 from app.schemas import ParsedIncident
-from app.triage import TriageError, resolve_location, rule_based_triage, run_triage
+from app.triage import TriageError, resolve_location, rule_based_triage, run_triage, run_triage_local
 from evaluation.dataset import Sample, load
 from evaluation.metrics import (SEVERITIES, confusion, macro, md_table, pct, per_class,
                                 safe_div, set_micro_prf, summarize)
@@ -56,19 +57,24 @@ def score_location(s: Sample, res) -> Dict:
 
 
 CACHE = os.path.join(os.path.dirname(__file__), "results", "gemini_cache.json")
+OLLAMA_CACHE = os.path.join(os.path.dirname(__file__), "results", "ollama_cache.json")
 
 
-def _load_cache() -> Dict:
+def _cache_path(mode: str) -> str:
+    return OLLAMA_CACHE if mode == "ollama" else CACHE
+
+
+def _load_cache(mode: str = "gemini") -> Dict:
     try:
-        with open(CACHE, encoding="utf-8") as f:
+        with open(_cache_path(mode), encoding="utf-8") as f:
             return json.load(f)
     except (OSError, ValueError):
         return {}
 
 
-def _save_cache(cache: Dict) -> None:
-    os.makedirs(os.path.dirname(CACHE), exist_ok=True)
-    with open(CACHE, "w", encoding="utf-8") as f:
+def _save_cache(cache: Dict, mode: str = "gemini") -> None:
+    os.makedirs(os.path.dirname(_cache_path(mode)), exist_ok=True)
+    with open(_cache_path(mode), "w", encoding="utf-8") as f:
         json.dump(cache, f)
 
 
@@ -91,7 +97,7 @@ def evaluate(mode: str, online: bool, limit: int = 0, sample: int = 0) -> Dict:
     settings = Settings(geocode_online=online)
     key_settings = get_settings()
     rows: List[Dict] = []
-    cache = _load_cache() if mode == "gemini" else {}
+    cache = _load_cache(mode) if mode in ("gemini", "ollama") else {}
     for s in data:
         t0 = time.perf_counter()
         parse_error = None
@@ -100,6 +106,10 @@ def evaluate(mode: str, online: bool, limit: int = 0, sample: int = 0) -> Dict:
                 parsed = rule_based_triage(s.text)
             elif s.text in cache:                      # resume: reuse an earlier successful Gemini answer
                 parsed = ParsedIncident.model_validate(cache[s.text])
+            elif mode == "ollama":                     # local model: no quota, so no pause needed
+                parsed = run_triage_local(s.text, settings=key_settings)
+                cache[s.text] = parsed.model_dump()
+                _save_cache(cache, mode)
             else:
                 parsed = run_triage(s.text, settings=key_settings)
                 cache[s.text] = parsed.model_dump()
@@ -203,7 +213,7 @@ def to_markdown(res: Dict) -> str:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", choices=["rules", "gemini"], default="rules")
+    ap.add_argument("--mode", choices=["rules", "gemini", "ollama"], default="rules")
     ap.add_argument("--online", action="store_true", help="use the OpenStreetMap geocoder")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--sample", type=int, default=0, help="stratified random sample of N messages (seed 42)")

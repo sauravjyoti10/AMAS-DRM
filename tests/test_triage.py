@@ -307,3 +307,25 @@ def test_geocoder_skips_online_lookup_when_budget_is_used_up(monkeypatch):
     geocode = triage_mod.make_default_geocoder(Settings(geocode_online=True, geocode_budget_s=0.0))
     hit = geocode("Khanapara bus stand" + triage_mod.GEO_SUFFIX)
     assert hit is not None and abs(hit[0] - 26.125) < 0.01
+
+
+def test_run_triage_local_parses_ollama_reply_and_reports_errors():
+    from app.config import Settings
+    from app.triage import TriageError, run_triage_local
+
+    def fake(url, payload, timeout):
+        assert url.endswith("/api/chat") and "properties" in payload["format"]
+        return {"message": {"content": '{"summary":"Flood","severity":"CRITICAL","casualties":3,'
+                                       '"location_text":"Zoo Road","needed_resources":[{"item_name":"First Aid Kits","quantity":2}]}'}}
+
+    got = run_triage_local("Flooding near Zoo Road, 3 trapped", settings=Settings(), post=fake)
+    assert got.severity == "CRITICAL" and got.casualties == 3 and got.location_text == "Zoo Road"
+
+    def down(url, payload, timeout):
+        raise OSError("connection refused")
+
+    try:
+        run_triage_local("x", settings=Settings(), post=down)
+        raise AssertionError("expected TriageError")
+    except TriageError:
+        pass
